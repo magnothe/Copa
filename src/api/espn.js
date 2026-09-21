@@ -14,7 +14,7 @@
    ────────────────────────────────────────────── */
 
 import { CREST_FALLBACK, LEAGUE_BY_KEY } from './leagues.js';
-import { brDateKey, brTime, espnDate, seasonWindow } from './dates.js';
+import { brDateKey, brTime, espnDate, seasonWindow, shiftDateKey } from './dates.js';
 
 const ESPN_HOST       = 'https://site.web.api.espn.com';
 const SCOREBOARD_BASE = `${ESPN_HOST}/apis/site/v2/sports/soccer`;
@@ -191,14 +191,37 @@ async function getJSON(url) {
 export async function fetchGames(leagueKey, from, to, bustSeconds) {
     const league = LEAGUE_BY_KEY[leagueKey];
     // `limit` é obrigatório: sem ele a ESPN corta a resposta em 100 partidas.
-    let url = `${SCOREBOARD_BASE}/${league.slug}/scoreboard?limit=1000&${cacheBust(bustSeconds || 20)}`;
-    if (from && to) url += `&dates=${espnDate(from)}-${espnDate(to)}`;
+    const base = `${SCOREBOARD_BASE}/${league.slug}/scoreboard?limit=1000&${cacheBust(bustSeconds || 20)}`;
 
-    const data = await getJSON(url);
-    return (data.events || [])
+    const raw = [];
+    if (from && to) {
+        // A ESPN deixou de aceitar intervalos (`dates=AAAAMMDD-AAAAMMDD` → HTTP 400).
+        // Dia (`AAAAMMDD`) e ano (`AAAA`) ainda funcionam: janelas curtas vão
+        // dia a dia, temporadas vão ano a ano, e o resultado é recortado aqui.
+        const periods = espnPeriods(from, to);
+        const pages = await Promise.all(periods.map(p => getJSON(`${base}&dates=${p}`)));
+        pages.forEach(data => raw.push(...(data.events || [])));
+    } else {
+        raw.push(...((await getJSON(base)).events || []));
+    }
+
+    const seen = new Set();
+    return raw
         .map(ev => normalizeEvent(ev, leagueKey))
-        .filter(Boolean)
+        .filter(g => g && !seen.has(g.id) && seen.add(g.id))
+        .filter(g => !from || !to || (g.dateKey >= from && g.dateKey <= to))
         .sort((a, b) => a.date - b.date);
+}
+
+/** Valores de `dates` que cobrem o intervalo: dias (até uma semana) ou anos. */
+function espnPeriods(from, to) {
+    const days = [];
+    for (let k = from; k <= to && days.length <= 7; k = shiftDateKey(k, 1)) days.push(espnDate(k));
+    if (days.length <= 7) return days;
+
+    const years = [];
+    for (let y = Number(from.slice(0, 4)); y <= Number(to.slice(0, 4)); y++) years.push(String(y));
+    return years;
 }
 
 /**
